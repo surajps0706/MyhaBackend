@@ -208,6 +208,41 @@ def fix_id(doc: Dict[str, Any]) -> Dict[str, Any]:
 def iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
+EMAIL_SENDING_TIMEOUT_MINUTES = 10
+
+async def recover_stuck_email(
+    db,
+    order_filter,
+    status_field,
+    timestamp_field
+):
+    cutoff = (
+        datetime.now(timezone.utc)
+        - timedelta(minutes=EMAIL_SENDING_TIMEOUT_MINUTES)
+    ).isoformat()
+
+    result = await db["orders"].update_many(
+        {
+            **order_filter,
+            status_field: "Sending",
+            timestamp_field: {"$lt": cutoff}
+        },
+        {
+            "$set": {
+                status_field: "Pending"
+            },
+            "$unset": {
+                timestamp_field: ""
+            }
+        }
+    )
+
+    if result.modified_count:
+        print(
+            f"♻️ Recovered {result.modified_count} stuck email(s):",
+            status_field
+        )
+
 # =============================
 # Image URL Builder (R2)
 # =============================
@@ -1343,15 +1378,139 @@ async def razorpay_webhook(request: Request):
         })
 
         if not existing:
+
+            # Check whether this payment belongs to an exchange request.
+            exchange = await db["exchange_requests"].find_one({
+                "razorpayOrderId": razorpay_order_id
+            })
+
+            if exchange:
+
+                # Validate exchange payment amount and currency.
+                expected_amount = int(
+                    round(
+                        float(exchange.get("paymentAmount", 0)) * 100
+                    )
+                )
+
+                if payment.get("amount") != expected_amount:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Exchange payment amount mismatch"
+                    )
+
+                if payment.get("currency") != "INR":
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Exchange payment currency mismatch"
+                    )
+
+                # Handle duplicate webhook delivery.
+                if exchange.get("paymentStatus") == "Paid":
+
+                    if exchange.get("razorpayPaymentId") == payment_id:
+                        return {
+                            "status": "already_processed",
+                            "type": "exchange"
+                        }
+
+                    return {
+                        "status": "payment_conflict",
+                        "type": "exchange"
+                    }
+
+                # Only size exchanges require this payment.
+                items = exchange.get("items") or []
+
+                size_items = [
+                    item for item in items
+                    if isinstance(item, dict)
+                    and item.get("reason") == "size_issue"
+                ]
+
+                if not size_items:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="No payable size exchange items found"
+                    )
+
+                if exchange.get("status") != "Payment Pending":
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Exchange is not awaiting payment"
+                    )
+
+                # Approve size exchange items only.
+                # Defective-product items remain unchanged.
+                updated_items = []
+
+                for item in items:
+                    updated_item = dict(item)
+
+                    if updated_item.get("reason") == "size_issue":
+                        updated_item["status"] = "Approved"
+
+                    updated_items.append(updated_item)
+
+                now = iso_now()
+
+                result = await db["exchange_requests"].update_one(
+                    {
+                        "requestId": exchange["requestId"],
+                        "razorpayOrderId": razorpay_order_id,
+                        "status": "Payment Pending",
+                        "paymentStatus": "Pending"
+                    },
+                    {
+                        "$set": {
+                            "items": updated_items,
+                            "status": "Approved",
+                            "paymentStatus": "Paid",
+                            "razorpayPaymentId": payment_id,
+                            "paymentVerifiedAt": now,
+                            "updatedAt": now
+                        }
+                    }
+                )
+
+                # Confirm concurrent or duplicate processing.
+                if result.modified_count != 1:
+
+                    latest = await db["exchange_requests"].find_one({
+                        "requestId": exchange["requestId"]
+                    })
+
+                    if not (
+                        latest
+                        and latest.get("paymentStatus") == "Paid"
+                        and latest.get("razorpayPaymentId") == payment_id
+                    ):
+                        raise HTTPException(
+                            status_code=500,
+                            detail="Exchange payment update failed"
+                        )
+
+                print(
+                    "✅ Exchange payment confirmed:",
+                    exchange["requestId"]
+                )
+
+                return {
+                    "status": "success",
+                    "type": "exchange",
+                    "requestId": exchange["requestId"],
+                    "paymentStatus": "Paid"
+                }
+
             print(
-                "⚠️ Pending order not found:",
+                "⚠️ Pending order or exchange not found:",
                 razorpay_order_id
             )
 
-            # Return 500 so Razorpay retries
+            # Return 500 so Razorpay retries.
             raise HTTPException(
                 status_code=500,
-                detail="Myha order not found"
+                detail="Myha order or exchange not found"
             )
 
         # 5. Verify payment amount and currency
@@ -1367,67 +1526,198 @@ async def razorpay_webhook(request: Request):
                 detail="Payment currency mismatch"
             )
 
-        # 6. Handle duplicate webhook delivery
+                # 6. Handle duplicate webhook delivery
         if existing.get("paymentStatus") == "Paid":
 
             if existing.get("razorpayPaymentId") == payment_id:
-                return {
-                    "status": "already_processed",
-                    "orderId": existing["orderId"]
-                }
+                print(
+                    "ℹ️ Payment already confirmed:",
+                    existing["orderId"]
+                )
+            else:
+                print(
+                    "⚠️ Different payment found for already paid order:",
+                    existing["orderId"]
+                )
 
-            print(
-                "⚠️ Different payment found for already paid order:",
-                existing["orderId"]
+                return {"status": "payment_conflict"}
+
+        else:
+
+            now = iso_now()
+
+            # 7. Update existing order atomically
+            result = await db["orders"].update_one(
+                {
+                    "orderId": existing["orderId"],
+                    "razorpayOrderId": razorpay_order_id,
+                    "paymentStatus": "Pending",
+                    "razorpayPaymentId": None
+                },
+                {
+                    "$set": {
+                        "razorpayPaymentId": payment_id,
+                        "paymentStatus": "Paid",
+                        "paymentConfirmed": True,
+                        "paymentCapturedAt": now,
+                        "status": "Ordered",
+                        "updatedAt": now,
+                        "statusTimeline.Ordered": now
+                    }
+                }
             )
 
-            return {"status": "payment_conflict"}
+            if result.modified_count != 1:
 
-        now = iso_now()
+                latest = await db["orders"].find_one({
+                    "orderId": existing["orderId"],
+                    "razorpayOrderId": razorpay_order_id
+                })
 
-        # 7. Update existing order atomically
-        result = await db["orders"].update_one(
-            {
-                "orderId": existing["orderId"],
-                "razorpayOrderId": razorpay_order_id,
-                "paymentStatus": "Pending",
-                "razorpayPaymentId": None
-            },
-            {
-                "$set": {
-                    "razorpayPaymentId": payment_id,
-                    "paymentStatus": "Paid",
-                    "paymentConfirmed": True,
-                    "paymentCapturedAt": now,
-                    "status": "Ordered",
-                    "updatedAt": now,
-                    "statusTimeline.Ordered": now
-                }
-            }
-        )
+                if not (
+                    latest
+                    and latest.get("paymentStatus") == "Paid"
+                    and latest.get("razorpayPaymentId") == payment_id
+                ):
+                    raise HTTPException(
+                        status_code=500,
+                        detail="Order update failed"
+                    )
 
-        if result.modified_count != 1:
+                print(
+                    "ℹ️ Payment confirmed concurrently:",
+                    existing["orderId"]
+                )
 
-            latest = await db["orders"].find_one({
-                "orderId": existing["orderId"]
-            })
+                # 8. Fetch latest confirmed order
+        saved_order = await db["orders"].find_one({
+            "orderId": existing["orderId"],
+            "razorpayOrderId": razorpay_order_id,
+            "paymentStatus": "Paid",
+            "razorpayPaymentId": payment_id
+        })
 
-            if (
-                latest
-                and latest.get("paymentStatus") == "Paid"
-                and latest.get("razorpayPaymentId") == payment_id
-            ):
-                return {"status": "already_processed"}
-
+        if not saved_order:
             raise HTTPException(
                 status_code=500,
-                detail="Order update failed"
+                detail="Confirmed order could not be retrieved"
             )
 
-        print(
-            "✅ Razorpay webhook confirmed order:",
-            existing["orderId"]
+        email_data = {
+            k: v for k, v in saved_order.items()
+            if k != "_id"
+        }
+
+        checkout = saved_order.get("checkoutData") or {}
+
+        order_filter = {
+            "orderId": existing["orderId"],
+            "razorpayOrderId": razorpay_order_id
+        }
+
+        # Recover emails stuck in Sending
+        await recover_stuck_email(
+            db,
+            order_filter,
+            "customerEmailStatus",
+            "customerEmailSendingAt"
         )
+
+        await recover_stuck_email(
+            db,
+            order_filter,
+            "adminEmailStatus",
+            "adminEmailSendingAt"
+        )
+
+        # CUSTOMER EMAIL
+
+        customer_email = checkout.get("email")
+
+        if customer_email:
+            claim = await db["orders"].update_one(
+                {
+                    **order_filter,
+                    "customerEmailStatus": {"$in": ["Pending", None]}
+                },
+                {
+                    "$set": {
+                        "customerEmailStatus": "Sending",
+                        "customerEmailSendingAt": iso_now()
+                    }
+                }
+            )
+
+            if claim.modified_count == 1:
+                try:
+                    await asyncio.to_thread(
+                        send_order_email,
+                        customer_email,
+                        email_data,
+                        is_admin=False
+                    )
+
+                    await db["orders"].update_one(
+                        order_filter,
+                        {
+                            "$set": {"customerEmailStatus": "Sent"},
+                            "$unset": {"customerEmailSendingAt": ""}
+                        }
+                    )
+
+                except Exception as email_error:
+                    print("Customer email failed:", email_error)
+
+                    await db["orders"].update_one(
+                        order_filter,
+                        {
+                            "$set": {"customerEmailStatus": "Pending"},
+                            "$unset": {"customerEmailSendingAt": ""}
+                        }
+                    )
+
+        # ADMIN EMAIL
+        if ADMIN_EMAIL:
+            claim = await db["orders"].update_one(
+                {
+                    **order_filter,
+                    "adminEmailStatus": {"$in": ["Pending", None]}
+                },
+                {
+                    "$set": {
+                        "adminEmailStatus": "Sending",
+                        "adminEmailSendingAt": iso_now()
+                    }
+                }
+            )
+
+            if claim.modified_count == 1:
+                try:
+                    await asyncio.to_thread(
+                        send_order_email,
+                        ADMIN_EMAIL,
+                        email_data,
+                        is_admin=True
+                    )
+
+                    await db["orders"].update_one(
+                        order_filter,
+                        {
+                            "$set": {"adminEmailStatus": "Sent"},
+                            "$unset": {"adminEmailSendingAt": ""}
+                        }
+                    )
+
+                except Exception as email_error:
+                    print("Admin email failed:", email_error)
+
+                    await db["orders"].update_one(
+                        order_filter,
+                        {
+                            "$set": {"adminEmailStatus": "Pending"},
+                            "$unset": {"adminEmailSendingAt": ""}
+                        }
+                    )
 
         return {
             "status": "success",
@@ -1447,15 +1737,26 @@ async def razorpay_webhook(request: Request):
         )
 
 
+
 @app.get("/order-payment-status/{order_id}")
 async def get_order_payment_status(
     order_id: str,
     razorpayOrderId: str
 ):
+    order_id_values = [order_id]
+
+    try:
+        numeric_order_id = int(order_id)
+
+        if str(numeric_order_id) == order_id:
+            order_id_values.append(numeric_order_id)
+
+    except (ValueError, TypeError):
+        pass
 
     order = await db["orders"].find_one(
         {
-            "orderId": order_id,
+            "orderId": {"$in": order_id_values},
             "razorpayOrderId": razorpayOrderId
         },
         {
@@ -1463,7 +1764,8 @@ async def get_order_payment_status(
             "orderId": 1,
             "paymentStatus": 1,
             "status": 1,
-            "grandTotal": 1
+            "grandTotal": 1,
+            "shippingCost": 1
         }
     )
 
@@ -1477,7 +1779,8 @@ async def get_order_payment_status(
         "orderId": order.get("orderId"),
         "paymentStatus": order.get("paymentStatus"),
         "status": order.get("status"),
-        "grandTotal": order.get("grandTotal")
+        "grandTotal": order.get("grandTotal"),
+        "shippingCost": order.get("shippingCost")
     }
 
 
@@ -1713,10 +2016,16 @@ async def create_order(request: Request):
             sleeve_type = item.get("sleeveType")
             sleeve_price = 0.0
 
-            fabric_price = safe_number(
-                product.get("fabricBasePrice", 0),
-                "fabric price"
-            )
+            fabric_price = 0.0
+
+            if product.get("enableFabricPrice") is True and sleeve_type:
+                raw_fabric_price = product.get("fabricBasePrice")
+
+                if raw_fabric_price not in (None, ""):
+                    fabric_price = safe_number(
+                    raw_fabric_price,
+                    "fabric price"
+                )
 
             if sleeve_type:
 
@@ -2051,7 +2360,10 @@ async def create_order(request: Request):
 
             "destination_pincode": pincode,
 
-            "paymentType": "Prepaid"
+            "paymentType": "Prepaid",
+
+            "customerEmailStatus": "Pending",
+            "adminEmailStatus": "Pending"
 
         }
 
@@ -2210,8 +2522,19 @@ async def save_order(request: Request):
     try:
 
         # 3. Find existing pending order
+        order_id_values = [myha_order_id]
+
+        try:
+            numeric_order_id = int(myha_order_id)
+
+            if str(numeric_order_id) == myha_order_id:
+                order_id_values.append(numeric_order_id)
+
+        except (ValueError, TypeError):
+            pass
+
         existing = await db["orders"].find_one({
-            "orderId": myha_order_id,
+            "orderId": {"$in": order_id_values},
             "razorpayOrderId": razorpay_order_id
         })
 
@@ -2222,9 +2545,143 @@ async def save_order(request: Request):
             )
 
         # 4. Handle duplicate confirmation safely
+                # 4. Handle duplicate confirmation safely
         if existing.get("paymentStatus") == "Paid":
 
             if existing.get("razorpayPaymentId") == payment_id:
+
+                email_data = {
+                    k: v for k, v in existing.items()
+                    if k != "_id"
+                }
+
+                checkout = existing.get("checkoutData") or {}
+
+                order_filter = {
+                    "orderId": existing["orderId"],
+                    "razorpayOrderId": razorpay_order_id
+                }
+
+                # Recover stuck emails
+                await recover_stuck_email(
+                    db, order_filter,
+                    "customerEmailStatus",
+                    "customerEmailSendingAt"
+                )
+
+                await recover_stuck_email(
+                    db, order_filter,
+                    "adminEmailStatus",
+                    "adminEmailSendingAt"
+                )
+
+                # CUSTOMER EMAIL
+
+                # CUSTOMER EMAIL
+                customer_email = checkout.get("email")
+
+                if customer_email:
+
+                    claim = await db["orders"].update_one(
+                        {
+                            **order_filter,
+                            "customerEmailStatus": {"$in": ["Pending", None]}
+                        },
+                        {
+                           "$set": {
+    "customerEmailStatus": "Sending",
+    "customerEmailSendingAt": iso_now()
+}
+                        }
+                    )
+
+                    if claim.modified_count == 1:
+                        try:
+                            send_order_email(
+                                customer_email,
+                                email_data,
+                                is_admin=False
+                            )
+
+                            await db["orders"].update_one(
+                                order_filter,
+                                {
+                                    "$set": {
+                                        "customerEmailStatus": "Sent"
+                                    },
+                                    "$unset": {
+                                        "customerEmailSendingAt": ""
+                                    }
+                                }
+                            )
+
+                        except Exception as email_error:
+                            print("Customer email failed:", email_error)
+
+                            await db["orders"].update_one(
+                                order_filter,
+                                {
+                                    "$set": {
+                                        "customerEmailStatus": "Pending"
+                                    },
+                                    "$unset": {
+                                        "customerEmailSendingAt": ""
+                                    }
+                                }
+                            )
+
+
+                # ADMIN EMAIL
+                if ADMIN_EMAIL:
+
+                    claim = await db["orders"].update_one(
+                        {
+                            **order_filter,
+                            "adminEmailStatus": {"$in": ["Pending", None]}
+                        },
+                        {
+                            "$set": {
+                                "adminEmailStatus": "Sending",
+                                "adminEmailSendingAt": iso_now()
+                            }
+                        }
+                    )
+
+                    if claim.modified_count == 1:
+                        try:
+                            send_order_email(
+                                ADMIN_EMAIL,
+                                email_data,
+                                is_admin=True
+                            )
+
+                            await db["orders"].update_one(
+                                order_filter,
+                                {
+                                    "$set": {
+                                        "adminEmailStatus": "Sent"
+                                    },
+                                    "$unset": {
+                                        "adminEmailSendingAt": ""
+                                    }
+                                }
+                            )
+
+                        except Exception as email_error:
+                            print("Admin email failed:", email_error)
+
+                            await db["orders"].update_one(
+                                order_filter,
+                                {
+                                    "$set": {
+                                        "adminEmailStatus": "Pending"
+                                    },
+                                    "$unset": {
+                                        "adminEmailSendingAt": ""
+                                    }
+                                }
+                            )
+
                 return {
                     "success": True,
                     "message": "Order already confirmed",
@@ -2238,21 +2695,82 @@ async def save_order(request: Request):
                 status_code=409,
                 detail="Order already paid with another payment"
             )
-
+        
         # 5. Fetch actual payment details from Razorpay
-        payment = razorpay_client.payment.fetch(payment_id)
+       
+                # 5. Fetch payment from Razorpay with short retries
 
+        payment = None
+
+        for attempt in range(4):
+
+            try:
+                payment = await asyncio.to_thread(
+                    razorpay_client.payment.fetch,
+                    payment_id
+                )
+
+            except Exception as e:
+                print(
+                    f"[PAYMENT VERIFY] Fetch attempt {attempt + 1} failed:",
+                    repr(e)
+                )
+                payment = None
+
+            if payment and payment.get("status") in ("captured", "failed"):
+                break
+
+            if attempt < 3:
+                await asyncio.sleep(1.5)
+
+        # If Razorpay is temporarily unavailable, do not fail the order.
+        if not payment:
+            return {
+                "success": False,
+                "pending": True,
+                "message": "Payment verification is processing. Please wait.",
+                "orderId": myha_order_id,
+                "razorpayOrderId": razorpay_order_id,
+                "paymentStatus": "Pending"
+            }
+
+        # Verify Razorpay order association
         if payment.get("order_id") != razorpay_order_id:
             raise HTTPException(
                 status_code=400,
                 detail="Payment does not match Razorpay order"
             )
 
-        if payment.get("status") != "captured":
+        payment_status = payment.get("status")
+
+        # A failed payment attempt must not be marked as Paid.
+        if payment_status == "failed":
             raise HTTPException(
                 status_code=400,
-                detail="Payment has not been captured"
+                detail="This payment attempt failed. You can retry payment."
             )
+
+        # Authorized is not the same as captured.
+        if payment_status != "captured":
+
+            print(
+                "[PAYMENT VERIFY] Payment not captured yet:",
+                {
+                    "orderId": myha_order_id,
+                    "paymentId": payment_id,
+                    "paymentStatus": payment_status
+                }
+            )
+
+            return {
+                "success": False,
+                "pending": True,
+                "message": "Payment is being processed. Please wait.",
+                "orderId": myha_order_id,
+                "razorpayOrderId": razorpay_order_id,
+                "paymentStatus": "Pending",
+                "razorpayPaymentStatus": payment_status
+            }
 
         # 6. Verify amount and currency
         expected_amount = existing.get("amountPaise")
@@ -2275,7 +2793,7 @@ async def save_order(request: Request):
         # 7. Update existing order (never insert another order)
         result = await db["orders"].update_one(
             {
-                "orderId": myha_order_id,
+                "orderId": existing["orderId"],
                 "razorpayOrderId": razorpay_order_id,
                 "paymentStatus": "Pending",
                 "razorpayPaymentId": None
@@ -2293,38 +2811,32 @@ async def save_order(request: Request):
             }
         )
 
-        # 8. Handle concurrent requests
+                # 8. Handle concurrent requests
         if result.modified_count != 1:
 
             latest = await db["orders"].find_one({
-                "orderId": myha_order_id,
+                "orderId": existing["orderId"],
                 "razorpayOrderId": razorpay_order_id
             })
 
-            if (
+            if not (
                 latest
                 and latest.get("paymentStatus") == "Paid"
                 and latest.get("razorpayPaymentId") == payment_id
             ):
-                return {
-                    "success": True,
-                    "message": "Order already confirmed",
-                    "orderId": myha_order_id,
-                    "paymentStatus": "Paid",
-                    "grandTotal": latest.get("grandTotal", 0),
-                    "shippingCost": latest.get("shippingCost", 0)
-                }
+                raise HTTPException(
+                    status_code=409,
+                    detail="Order confirmation could not be completed"
+                )
 
-            raise HTTPException(
-                status_code=409,
-                detail="Order confirmation could not be completed"
-            )
+            # Same payment was already confirmed by another request.
+            # Continue to fetch the order and process pending emails.
 
         # 9. Fetch confirmed order
         saved_order = await db["orders"].find_one({
-            "orderId": myha_order_id,
-            "razorpayOrderId": razorpay_order_id
-        })
+    "orderId": existing["orderId"],
+    "razorpayOrderId": razorpay_order_id
+})
 
         if not saved_order:
             raise HTTPException(
@@ -2337,28 +2849,135 @@ async def save_order(request: Request):
             if k != "_id"
         }
 
-        # 10. Send confirmation emails
+         # 10. Send confirmation emails safely
+
         checkout = saved_order.get("checkoutData") or {}
 
-        if checkout.get("email"):
-            try:
-                send_order_email(
-                    checkout["email"],
-                    email_data,
-                    is_admin=False
-                )
-            except Exception as email_error:
-                print("Customer email failed:", email_error)
+        order_filter = {
+            "orderId": existing["orderId"],
+            "razorpayOrderId": razorpay_order_id
+        }
 
+        # Recover stuck emails
+        await recover_stuck_email(
+            db, order_filter,
+            "customerEmailStatus",
+            "customerEmailSendingAt"
+        )
+
+        await recover_stuck_email(
+            db, order_filter,
+            "adminEmailStatus",
+            "adminEmailSendingAt"
+        )
+
+        # CUSTOMER EMAIL
+
+        # CUSTOMER EMAIL
+        customer_email = checkout.get("email")
+
+        if customer_email:
+
+            claim = await db["orders"].update_one(
+                {
+                    **order_filter,
+                    "customerEmailStatus": {"$in": ["Pending", None]}
+                },
+                {
+                    "$set": {
+                        "customerEmailStatus": "Sending",
+                        "customerEmailSendingAt": iso_now()
+                    }
+                }
+            )
+
+            if claim.modified_count == 1:
+                try:
+                    await asyncio.to_thread(
+                        send_order_email,
+                        customer_email,
+                        email_data,
+                        is_admin=False
+                    )
+
+                    await db["orders"].update_one(
+                        order_filter,
+                        {
+                            "$set": {
+                                "customerEmailStatus": "Sent"
+                            },
+                            "$unset": {
+                                "customerEmailSendingAt": ""
+                            }
+                        }
+                    )
+
+                except Exception as email_error:
+                    print("Customer email failed:", email_error)
+
+                    await db["orders"].update_one(
+                        order_filter,
+                        {
+                            "$set": {
+                                "customerEmailStatus": "Pending"
+                            },
+                            "$unset": {
+                                "customerEmailSendingAt": ""
+                            }
+                        }
+                    )
+
+        # ADMIN EMAIL
         if ADMIN_EMAIL:
-            try:
-                send_order_email(
-                    ADMIN_EMAIL,
-                    email_data,
-                    is_admin=True
-                )
-            except Exception as email_error:
-                print("Admin email failed:", email_error)
+
+            claim = await db["orders"].update_one(
+                {
+                    **order_filter,
+                    "adminEmailStatus": {"$in": ["Pending", None]}
+                },
+                {
+                    "$set": {
+                        "adminEmailStatus": "Sending",
+                        "adminEmailSendingAt": iso_now()
+                    }
+                }
+            )
+
+            if claim.modified_count == 1:
+                try:
+                    await asyncio.to_thread(
+                        send_order_email,
+                        ADMIN_EMAIL,
+                        email_data,
+                        is_admin=True
+                    )
+
+                    await db["orders"].update_one(
+                        order_filter,
+                        {
+                            "$set": {
+                                "adminEmailStatus": "Sent"
+                            },
+                            "$unset": {
+                                "adminEmailSendingAt": ""
+                            }
+                        }
+                    )
+
+                except Exception as email_error:
+                    print("Admin email failed:", email_error)
+
+                    await db["orders"].update_one(
+                        order_filter,
+                        {
+                            "$set": {
+                                "adminEmailStatus": "Pending"
+                            },
+                            "$unset": {
+                                "adminEmailSendingAt": ""
+                            }
+                        }
+                    )
 
         # 11. Return success
         return {
@@ -3429,7 +4048,24 @@ async def get_all_reviews(
 # shipment charge
 # =============================
 @app.get("/shipping-charge")
-async def get_shipping_charge(d_pin: str, weight: int = 500, pt: str = "Pre-paid"):
+async def get_shipping_charge(
+    d_pin: str,
+    weight: int = 500,
+    pt: str = "Pre-paid"
+):
+    # Validate destination pincode
+    if not re.fullmatch(r"[0-9]{6}", d_pin):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid delivery pincode"
+        )
+
+    if not DELHIVERY_API_TOKEN:
+        raise HTTPException(
+            status_code=500,
+            detail="Shipping service is not configured"
+        )
+
     params = {
         "md": "S",
         "ss": "Delivered",
@@ -3444,26 +4080,61 @@ async def get_shipping_charge(d_pin: str, weight: int = 500, pt: str = "Pre-paid
         "Content-Type": "application/json"
     }
 
-    async with httpx.AsyncClient() as client:
-        response = await client.get(
-            f"{DELHIVERY_BASE_URL}/api/kinko/v1/invoice/charges/.json",
-            params=params,
-            headers=headers
-        )
-
-    if response.status_code != 200:
-        raise HTTPException(status_code=500, detail="Failed to fetch shipping charges")
-
-    data = response.json()
-    print("📦 Raw shipping response:", data)
-
-    # ✅ Correct extraction from list
     try:
-        amount = float(data[0].get("total_amount", 0)) if isinstance(data, list) and data else 0
-    except Exception:
-        amount = 0
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.get(
+                f"{DELHIVERY_BASE_URL.rstrip('/')}/api/kinko/v1/invoice/charges/.json",
+                params=params,
+                headers=headers
+            )
 
-    return {"total_amount": amount}
+        if response.status_code != 200:
+            print(
+                "❌ Delhivery shipping error:",
+                response.status_code,
+                response.text[:1000]
+            )
+
+            raise HTTPException(
+                status_code=502,
+                detail="Unable to calculate delivery charges"
+            )
+
+        data = response.json()
+
+        print("📦 Raw Delhivery shipping response:", data)
+
+        if isinstance(data, list) and data:
+            raw_amount = data[0].get("total_amount")
+
+        elif isinstance(data, dict):
+            raw_amount = data.get("total_amount")
+
+        else:
+            raise ValueError("Unexpected Delhivery response format")
+
+        if raw_amount is None or raw_amount == "":
+            raise ValueError("Delivery amount missing from response")
+
+        amount = float(raw_amount)
+
+        if not math.isfinite(amount) or amount < 0:
+            raise ValueError("Invalid delivery amount")
+
+        return {
+            "total_amount": amount
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        print("❌ Shipping calculation exception:", str(e))
+
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to calculate delivery charges. Please try again."
+        )
 
 # =============================
 # Admin: Cancel Order
@@ -6505,12 +7176,36 @@ async def verify_exchange_payment(request: Request):
                 detail="Invalid payment currency."
             )
 
-        if payment.get("status") != "captured":
+        payment_status = payment.get("status")
+
+# Payment is still processing or awaiting capture.
+        if payment_status in ("created", "authorized"):
+
+            print(
+                "[EXCHANGE PAYMENT] Payment not captured yet:",
+            {
+                "requestId": request_id,
+                "paymentId": razorpay_payment_id,
+                "paymentStatus": payment_status
+            }
+        )
+
+            return {
+                "success": False,
+                "pending": True,
+                "message": "Your payment is being processed. Please wait for confirmation.",
+                "requestId": request_id,
+                "paymentStatus": "Pending",
+                "razorpayPaymentStatus": payment_status
+            }
+
+# Reject an actually failed or otherwise invalid payment.
+        if payment_status != "captured":
 
             raise HTTPException(
-                status_code=400,
-                detail="Payment has not been captured yet."
-            )
+            status_code=400,
+            detail="Payment was not successful. Please contact support if money was deducted."
+        )
 
         # ----------------------------------------------------
         # 7. Idempotency
@@ -6529,6 +7224,13 @@ async def verify_exchange_payment(request: Request):
                     "message": "Exchange payment was already verified.",
 
                     "requestId": request_id,
+
+                    "originalOrderId": str(
+                        exchange.get("originalOrderId")
+                        or exchange.get("orderId")
+                        or exchange.get("order_id")
+                        or ""
+                    ).strip(),
 
                     "status": exchange.get("status"),
 
@@ -6624,6 +7326,13 @@ async def verify_exchange_payment(request: Request):
 
                     "requestId": request_id,
 
+                    "originalOrderId": str(
+                        latest.get("originalOrderId")
+                        or latest.get("orderId")
+                        or latest.get("order_id")
+                        or ""
+                    ).strip(),
+
                     "status": latest.get("status"),
 
                     "paymentStatus": "Paid"
@@ -6643,9 +7352,9 @@ async def verify_exchange_payment(request: Request):
         original_order_id = str(
             exchange.get("originalOrderId")
             or exchange.get("orderId")
+            or exchange.get("order_id")
             or ""
         ).strip()
-
         return {
 
             "success": True,
