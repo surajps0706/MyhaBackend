@@ -1350,8 +1350,108 @@ async def razorpay_webhook(request: Request):
 
         event = json.loads(body)
 
-        # 3. Process captured payments only
-        if event.get("event") != "payment.captured":
+        event_type = event.get("event")
+
+# =====================================================
+# 3. HANDLE FAILED PAYMENTS
+# =====================================================
+
+        if event_type == "payment.failed":
+
+            payment = (
+                event.get("payload", {})
+                .get("payment", {})
+                .get("entity", {})
+            )
+
+            payment_id = payment.get("id")
+            razorpay_order_id = payment.get("order_id")
+
+            if not payment_id or not razorpay_order_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Missing failed payment details"
+                )
+
+    # Find the corresponding Myha order
+            existing_order = await db["orders"].find_one(
+                {"razorpayOrderId": razorpay_order_id},
+                {"orderId": 1}
+            )
+
+            myha_order_id = (
+                existing_order.get("orderId")
+                if existing_order
+                else None
+            )
+
+    # Razorpay event ID helps prevent duplicate records
+            razorpay_event_id = request.headers.get(
+                "X-Razorpay-Event-Id"
+            )
+
+            event_key = (
+                razorpay_event_id
+                or f"payment.failed:{payment_id}"
+            )
+
+            failed_attempt = {
+                "eventKey": event_key,
+                "razorpayEventId": razorpay_event_id,
+
+                "orderId": myha_order_id,
+                "razorpayOrderId": razorpay_order_id,
+                "razorpayPaymentId": payment_id,
+
+                "event": "payment.failed",
+                "paymentStatus": payment.get("status"),
+                "paymentMethod": payment.get("method"),
+
+                "amount": payment.get("amount"),
+                "currency": payment.get("currency"),
+
+                "errorCode": payment.get("error_code"),
+                "errorDescription": payment.get("error_description"),
+                "errorSource": payment.get("error_source"),
+                "errorStep": payment.get("error_step"),
+                "errorReason": payment.get("error_reason"),
+
+                "razorpayCreatedAt": payment.get("created_at"),
+                "recordedAt": iso_now()
+            }
+
+    # Store once, even if Razorpay retries the webhook
+            await db["payment_attempts"].update_one(
+                {"eventKey": event_key},
+                {
+                    "$setOnInsert": failed_attempt
+                },
+                upsert=True
+            )
+
+            print(
+                "❌ RAZORPAY PAYMENT FAILED:",
+                {
+                "orderId": myha_order_id,
+                "paymentId": payment_id,
+                "errorCode": payment.get("error_code"),
+                "errorDescription": payment.get("error_description"),
+                "errorReason": payment.get("error_reason")
+                }
+            )
+
+            return {
+                "status": "recorded",
+                "type": "payment.failed",
+                "orderId": myha_order_id
+            }
+
+
+# =====================================================
+# 4. PROCESS SUCCESSFUL CAPTURED PAYMENTS
+# =====================================================
+
+        if event_type != "payment.captured":
             return {"status": "ignored"}
 
         payment = (
