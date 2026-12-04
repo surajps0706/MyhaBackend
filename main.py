@@ -1737,6 +1737,90 @@ async def razorpay_webhook(request: Request):
         )
 
 
+@app.post("/checkout-event")
+async def log_checkout_event(request: Request):
+
+    try:
+        data = await request.json()
+
+        order_id = str(data.get("orderId") or "").strip()
+        razorpay_order_id = str(data.get("razorpayOrderId") or "").strip()
+        event = str(data.get("event") or "").strip()
+
+        allowed_events = {
+            "checkout_instance_created",
+            "checkout_open_requested",
+            "checkout_open_called",
+            "checkout_dismissed",
+            "payment_submit",
+            "payment_failed",
+            "payment_success_callback",
+            "checkout_init_error"
+        }
+
+        if not order_id or not razorpay_order_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Order identifiers are required"
+            )
+
+        if event not in allowed_events:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid checkout event"
+            )
+
+        # Verify that both IDs belong to the same Myha order
+        order = await db["orders"].find_one({
+            "orderId": order_id,
+            "razorpayOrderId": razorpay_order_id
+        })
+
+        if not order:
+            raise HTTPException(
+                status_code=404,
+                detail="Order not found"
+            )
+
+        event_document = {
+            "orderId": order_id,
+            "razorpayOrderId": razorpay_order_id,
+            "event": event,
+            "details": (
+    data.get("details")
+    if isinstance(data.get("details"), dict)
+    else {}
+),
+            "serverTimestamp": datetime.now(timezone.utc),
+            "clientTimestamp": data.get("timestamp"),
+            "userAgent": str(data.get("userAgent") or "")[:500]
+        }
+
+        await db["checkout_events"].insert_one(event_document)
+
+        print(
+            f"📌 CHECKOUT EVENT | "
+            f"Order: {order_id} | "
+            f"Event: {event}"
+        )
+
+        return {
+            "status": "success",
+            "message": "Checkout event recorded"
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        print("❌ Checkout event logging error:", str(e))
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to record checkout event"
+        )
+
+
 
 @app.get("/order-payment-status/{order_id}")
 async def get_order_payment_status(
