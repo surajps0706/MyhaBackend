@@ -2466,22 +2466,20 @@ async def create_order(request: Request):
         # 9. CREATE RAZORPAY ORDER
         # =====================================================
 
-        razorpay_order = razorpay_client.order.create({
-
-            "amount": amount_paise,
-            "currency": "INR",
-
-            "receipt": f"MYHA{order_id}",
-
-            "notes": {
-                "name": name,
-                "phone": phone,
-                "myha_order_id": str(order_id)
+        razorpay_order = await asyncio.to_thread(
+            razorpay_client.order.create,
+            {
+                "amount": amount_paise,
+                "currency": "INR",
+                "receipt": f"MYHA{order_id}",
+                "notes": {
+                    "name": name,
+                    "phone": phone,
+                    "myha_order_id": str(order_id)
+                },
             },
-
-            "payment_capture": 1
-
-        })
+            timeout=(5, 20)
+        )
 
         if not razorpay_order.get("id"):
             raise HTTPException(
@@ -2891,7 +2889,8 @@ async def save_order(request: Request):
             try:
                 payment = await asyncio.to_thread(
                     razorpay_client.payment.fetch,
-                    payment_id
+                    payment_id,
+                    timeout=(5, 15)
                 )
 
             except Exception as e:
@@ -3133,7 +3132,7 @@ async def save_order(request: Request):
                         send_order_email,
                         ADMIN_EMAIL,
                         email_data,
-                        is_admin=True
+                        is_admin=True                                                                                 
                     )
 
                     await db["orders"].update_one(
@@ -7073,31 +7072,21 @@ async def create_exchange_payment(request: Request):
 
         print("[EXCHANGE PAYMENT] Calling Razorpay order API")
 
-        razorpay_order = razorpay_client.order.create({
-
-            "amount": amount_paise,
-
-            "currency": "INR",
-
-            "receipt": request_id,
-
-            "notes": {
-
-                "exchangeRequestId": request_id,
-
-                "originalOrderId": str(order_id),
-
-                "paymentType": "Grouped Size Exchange Shipping",
-
-                "sizeExchangeCount": str(
-                    size_exchange_count
-                )
-
+        razorpay_order = await asyncio.to_thread(
+            razorpay_client.order.create,
+            {
+                "amount": amount_paise,
+                    "currency": "INR",
+                "receipt": request_id,
+                "notes": {
+                    "exchangeRequestId": request_id,
+                    "originalOrderId": str(order_id),
+                    "paymentType": "Grouped Size Exchange Shipping",
+                    "sizeExchangeCount": str(size_exchange_count)
+                },
             },
-
-            "payment_capture": 1
-
-        })
+            timeout=(5, 20)
+        )
 
         print("[EXCHANGE PAYMENT] Razorpay order created:", razorpay_order.get("id"))
 
@@ -7325,9 +7314,37 @@ async def verify_exchange_payment(request: Request):
         # 5. Fetch payment
         # ----------------------------------------------------
 
-        payment = razorpay_client.payment.fetch(
-            razorpay_payment_id
+        # ----------------------------------------------------
+# 5. FETCH PAYMENT WITH TIMEOUT AND ERROR HANDLING
+# ----------------------------------------------------
+
+        try:
+
+            payment = await asyncio.to_thread(
+                razorpay_client.payment.fetch,
+                razorpay_payment_id,
+                timeout=(5, 15)
         )
+
+        except Exception as e:
+
+            print(
+                "[EXCHANGE PAYMENT] Razorpay payment fetch failed:",
+                repr(e)
+            )
+
+            return {
+                "success": False,
+                "pending": True,
+                "message": (
+                    "Payment verification is temporarily unavailable. "
+                    "Please wait while we confirm your payment. "
+                    "Do not pay again."
+                ),
+                "requestId": request_id,
+                "paymentStatus": "Pending",
+                "razorpayPaymentId": razorpay_payment_id
+            }
 
         if payment.get("order_id") != razorpay_order_id:
 
