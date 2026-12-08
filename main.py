@@ -1855,7 +1855,12 @@ async def log_checkout_event(request: Request):
             "payment_submit",
             "payment_failed",
             "payment_success_callback",
-            "checkout_init_error"
+            "checkout_init_error",
+
+            # New checkout behaviour tracking
+            "checkout_tab_hidden",
+            "checkout_tab_visible",
+            "checkout_pagehide"
         }
 
         if not order_id or not razorpay_order_id:
@@ -1901,7 +1906,9 @@ async def log_checkout_event(request: Request):
         print(
             f"📌 CHECKOUT EVENT | "
             f"Order: {order_id} | "
-            f"Event: {event}"
+            f"Razorpay: {razorpay_order_id} | "
+            f"Event: {event} | "
+            f"Details: {event_document['details']}"
         )
 
         return {
