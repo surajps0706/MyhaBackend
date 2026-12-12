@@ -164,6 +164,145 @@ ORIGIN_PINCODE = os.getenv("ORIGIN_PINCODE")
 
 razorpay_client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
 
+
+
+async def resolve_myha_order_from_razorpay(
+    razorpay_order_id,
+    payment_amount,
+    payment_currency
+):
+    """
+    Recover an existing Myha order when its Razorpay order ID
+    has not yet been attached to MongoDB.
+    """
+
+    try:
+
+        # 1. Try normal lookup first
+        existing = await db["orders"].find_one({
+            "razorpayOrderId": razorpay_order_id
+        })
+
+        if existing:
+            return existing
+
+        # 2. Fetch actual Razorpay order details
+        razorpay_order = await asyncio.to_thread(
+            razorpay_client.order.fetch,
+            razorpay_order_id,
+            timeout=(5, 15)
+        )
+
+        if not razorpay_order:
+            return None
+
+        # 3. Verify Razorpay order identity
+        if razorpay_order.get("id") != razorpay_order_id:
+            return None
+
+        # 4. Verify amount and currency
+        if razorpay_order.get("amount") != payment_amount:
+            print("Webhook recovery: Razorpay amount mismatch")
+            return None
+
+        if razorpay_order.get("currency") != payment_currency:
+            print("Webhook recovery: Razorpay currency mismatch")
+            return None
+
+        # 5. Read Myha order ID from Razorpay notes
+        notes = razorpay_order.get("notes") or {}
+
+        myha_order_id = notes.get("myha_order_id")
+
+        if not myha_order_id:
+            print("Webhook recovery: Myha order ID missing in notes")
+            return None
+
+        # Support both string and integer order IDs
+        order_id_values = [str(myha_order_id)]
+
+        try:
+            numeric_id = int(myha_order_id)
+
+            if str(numeric_id) == str(myha_order_id):
+                order_id_values.append(numeric_id)
+
+        except (ValueError, TypeError):
+            pass
+
+        # 6. Find the existing Myha order
+        myha_order = await db["orders"].find_one({
+            "orderId": {"$in": order_id_values}
+        })
+
+        if not myha_order:
+            print(
+                "Webhook recovery: Myha order not found:",
+                myha_order_id
+            )
+            return None
+
+        # 7. Verify against the saved Myha order
+        if myha_order.get("amountPaise") != payment_amount:
+            print("Webhook recovery: Myha amount mismatch")
+            return None
+
+        if myha_order.get("currency", "INR") != payment_currency:
+            print("Webhook recovery: Myha currency mismatch")
+            return None
+
+        # 8. Attach Razorpay ID to the SAME Myha order
+        update_result = await db["orders"].update_one(
+            {
+                "_id": myha_order["_id"],
+                "$or": [
+                    {"razorpayOrderId": None},
+                    {"razorpayOrderId": razorpay_order_id}
+                ]
+            },
+            {
+                "$set": {
+                    "razorpayOrderId": razorpay_order_id,
+                    "razorpayCreationStatus": "RecoveredFromWebhook",
+                    "updatedAt": iso_now()
+                }
+            }
+        )
+
+        # 9. Verify the final saved record
+        recovered_order = await db["orders"].find_one({
+            "_id": myha_order["_id"],
+            "razorpayOrderId": razorpay_order_id
+        })
+
+        if not recovered_order:
+            print(
+                "Webhook recovery: Could not attach Razorpay ID:",
+                myha_order_id
+            )
+            return None
+
+        print(
+            "✅ MYHA ORDER RECOVERED FROM WEBHOOK:",
+            {
+                "myhaOrderId": recovered_order.get("orderId"),
+                "razorpayOrderId": razorpay_order_id,
+                "modified": update_result.modified_count
+            }
+        )
+
+        return recovered_order
+
+    except Exception as e:
+
+        print(
+            "Webhook order recovery error:",
+            repr(e)
+        )
+
+        raise
+
+
 # cloudinary.config(
 #     cloud_name=CLOUDINARY_CLOUD_NAME,
 #     api_key=CLOUDINARY_API_KEY,
@@ -1374,15 +1513,29 @@ async def razorpay_webhook(request: Request):
                 )
 
     # Find the corresponding Myha order
-            existing_order = await db["orders"].find_one(
-                {"razorpayOrderId": razorpay_order_id},
-                {"orderId": 1}
-            )
+            # First check for a normal Myha order.
+            existing_order = await db["orders"].find_one({
+                "razorpayOrderId": razorpay_order_id
+            })
+
+# If not found, check whether it belongs to an exchange.
+            if not existing_order:
+                exchange_order = await db["exchange_requests"].find_one({
+                    "razorpayOrderId": razorpay_order_id
+                })
+
+    # Only attempt Myha recovery if it is not an exchange.
+                if not exchange_order:
+                    existing_order = await resolve_myha_order_from_razorpay(
+                        razorpay_order_id,
+                        payment.get("amount"),
+                        payment.get("currency")
+                    )
 
             myha_order_id = (
                 existing_order.get("orderId")
                 if existing_order
-                else None
+                    else None
             )
 
     # Razorpay event ID helps prevent duplicate records
@@ -1473,16 +1626,19 @@ async def razorpay_webhook(request: Request):
             return {"status": "ignored"}
 
         # 4. Find existing Myha order
+        # 4. First check whether this is a normal Myha order.
         existing = await db["orders"].find_one({
             "razorpayOrderId": razorpay_order_id
         })
 
         if not existing:
 
-            # Check whether this payment belongs to an exchange request.
+    # Check exchange requests BEFORE attempting Myha recovery.
             exchange = await db["exchange_requests"].find_one({
                 "razorpayOrderId": razorpay_order_id
             })
+
+            
 
             if exchange:
 
@@ -1602,16 +1758,24 @@ async def razorpay_webhook(request: Request):
                     "paymentStatus": "Paid"
                 }
 
-            print(
-                "⚠️ Pending order or exchange not found:",
-                razorpay_order_id
+            # Exchange not found. Now attempt Myha order recovery.
+            existing = await resolve_myha_order_from_razorpay(
+                razorpay_order_id,
+                payment.get("amount"),
+                payment.get("currency")
             )
 
-            # Return 500 so Razorpay retries.
-            raise HTTPException(
-                status_code=500,
-                detail="Myha order or exchange not found"
-            )
+            if not existing:
+                print(
+                    "⚠️ Pending order or exchange not found:",
+                    razorpay_order_id
+                )
+
+    # Return 500 so Razorpay retries.
+                raise HTTPException(
+                    status_code=500,
+                    detail="Myha order or exchange not found"
+                )
 
         # 5. Verify payment amount and currency
         if payment.get("amount") != existing.get("amountPaise"):
@@ -2002,19 +2166,21 @@ import httpx
 
 
 def create_razorpay_order(payload):
+
     client = razorpay.Client(
         auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET)
     )
 
     try:
-        return client.order.create(
+        response = client.order.create(
             payload,
             timeout=(5, 20)
         )
+
+        return response
+
     finally:
         client.session.close()
-
-
 
 @app.post("/create-order")
 async def create_order(request: Request):
@@ -2476,54 +2642,28 @@ async def create_order(request: Request):
                 detail="Invalid order amount"
             )
 
+        
         # =====================================================
         # 8. GENERATE MYHA ORDER ID
         # =====================================================
 
         order_id = await get_next_order_id()
-
-        # =====================================================
-        # 9. CREATE RAZORPAY ORDER
-        # =====================================================
-
-        order_payload = {
-            "amount": amount_paise,
-            "currency": "INR",
-            "receipt": f"MYHA{order_id}",
-            "notes": {
-                "name": name,
-                "phone": phone,
-                "myha_order_id": str(order_id)
-            }
-        }
-
-        razorpay_order = await asyncio.to_thread(
-            create_razorpay_order,
-            order_payload
-        )
-
-        if not razorpay_order.get("id"):
-            raise HTTPException(
-                502,
-                detail="Razorpay order creation failed"
-            )
-
-        # =====================================================
-        # 10. SAVE VERIFIED PENDING ORDER
-        # =====================================================
-
         now = iso_now()
 
-        order_document = {
+        # =====================================================
+        # 9. PREPARE AND SAVE MYHA ORDER BEFORE RAZORPAY
+        # =====================================================
 
+        order_document = {
             "orderId": order_id,
 
-            "razorpayOrderId": razorpay_order["id"],
+            "razorpayOrderId": None,
             "razorpayPaymentId": None,
+
+            "razorpayCreationStatus": "Creating",
 
             "paymentStatus": "Pending",
             "paymentConfirmed": False,
-
             "status": "Payment Pending",
 
             "createdAt": now,
@@ -2549,86 +2689,196 @@ async def create_order(request: Request):
             "cartItems": verified_cart,
 
             "cartTotal": cart_total,
-
-            # Includes Delhivery + ₹20 packing
             "shippingCost": shipping_cost,
-
-            # Separate ₹20 handling charge when quantity >= 3
             "handlingCharge": handling_charge,
-
             "grandTotal": grand_total,
 
             "amountPaise": amount_paise,
             "currency": "INR",
 
             "destination_pincode": pincode,
-
             "paymentType": "Prepaid",
 
             "customerEmailStatus": "Pending",
             "adminEmailStatus": "Pending"
-
         }
 
-        await db["orders"].insert_one(order_document)
+        # Save internal order FIRST.
+        insert_result = await db["orders"].insert_one(order_document)
 
         print(
-            "✅ Secure pending order created:",
+            "MYHA pending order saved:",
+            order_id,
+            insert_result.inserted_id
+        )
+
+        # =====================================================
+        # 10. CREATE RAZORPAY ORDER
+        # =====================================================
+
+        order_payload = {
+            "amount": amount_paise,
+            "currency": "INR",
+            "receipt": f"MYHA{order_id}",
+            "notes": {
+                "name": name,
+                "phone": phone,
+                "myha_order_id": str(order_id)
+            }
+        }
+
+        try:
+
+            razorpay_order = await asyncio.to_thread(
+                create_razorpay_order,
+                order_payload
+            )
+
+            razorpay_order_id = razorpay_order.get("id")
+
+            if not razorpay_order_id:
+                raise RuntimeError(
+                    "Razorpay response did not contain an order ID"
+                )
+
+        except Exception as razorpay_error:
+
+            # Do not delete the Myha order.
+            # A timeout does not prove Razorpay failed to create its order.
+
+            await db["orders"].update_one(
+                {
+                    "_id": insert_result.inserted_id
+                },
+                {
+                    "$set": {
+                        "razorpayCreationStatus": "Unknown",
+                        "razorpayCreationError": str(razorpay_error)[:1000],
+                        "updatedAt": iso_now()
+                    }
+                }
+            )
+
+            print(
+                "RAZORPAY CREATION RESULT UNKNOWN:",
+                {
+                    "myhaOrderId": order_id,
+                    "error": repr(razorpay_error)
+                }
+            )
+
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "message": (
+                        "Payment order creation could not be confirmed. "
+                        "Do not retry payment until this order is checked."
+                    ),
+                    "orderId": order_id,
+                    "paymentStatus": "Pending",
+                    "razorpayCreationStatus": "Unknown"
+                }
+            )
+
+        # =====================================================
+        # 11. UPDATE THE SAME MYHA ORDER WITH RAZORPAY ORDER ID
+        # =====================================================
+
+        update_result = await db["orders"].update_one(
             {
-                "orderId": order_id,
-                "cartTotal": cart_total,
-                "deliveryCharge": delivery_charge,
-                "packingCharge": packing_charge,
-                "shippingCost": shipping_cost,
-                "handlingCharge": handling_charge,
-                "grandTotal": grand_total,
+                "_id": insert_result.inserted_id,
+                "$or": [
+            {"razorpayOrderId": None},
+            {"razorpayOrderId": razorpay_order_id}
+        ]
+    },
+            {
+                "$set": {
+                    "razorpayOrderId": razorpay_order_id,
+                    "razorpayCreationStatus": "Created",
+                    "updatedAt": iso_now()
+                }
+            }
+        )
+
+        if update_result.matched_count != 1:
+
+            existing_order = await db["orders"].find_one({
+                "_id": insert_result.inserted_id
+            })
+
+            if not (
+                existing_order
+                and existing_order.get("razorpayOrderId") == razorpay_order_id
+            ):
+                raise HTTPException(
+                    status_code=500,
+                    detail="Razorpay order reconciliation required"
+                )
+
+        if update_result.modified_count != 1:
+
+            print(
+                "CRITICAL: Razorpay order created but Myha record "
+                "could not be updated:",
+                order_id,
+                razorpay_order_id
+            )
+
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "message": "Payment order requires reconciliation.",
+                    "orderId": order_id,
+                    "razorpayOrderId": razorpay_order_id
+                }
+            )
+
+        print(
+            "RAZORPAY ORDER CREATED SUCCESSFULLY:",
+            {
+                "myhaOrderId": order_id,
+                "razorpayOrderId": razorpay_order_id,
                 "amountPaise": amount_paise
             }
         )
 
         # =====================================================
-        # 11. RETURN VERIFIED ORDER TOTALS
+        # 12. RETURN VERIFIED ORDER DETAILS
         # =====================================================
 
         return {
-
             "success": True,
-
             "message": "Pending order created",
 
             "orderId": order_id,
-
             "razorpay_order": razorpay_order,
 
             "cartTotal": cart_total,
-
             "deliveryCharge": delivery_charge,
-
             "packingCharge": packing_charge,
-
             "shippingCharge": shipping_cost,
-
             "handlingCharge": handling_charge,
-
             "grandTotal": grand_total
-
         }
 
+
+    
     except HTTPException:
         raise
 
     except Exception as e:
 
-        print(
-            "❌ Secure order creation error:",
-            type(e).__name__,
-            str(e)
-        )
+        import traceback
+
+        print("SECURE ORDER CREATION ERROR:")
+        traceback.print_exc()
 
         raise HTTPException(
             status_code=500,
             detail="Could not create order"
         )
+
 
 # ===================================================
 # Helper: Delhivery Shipping Charge Fetch
