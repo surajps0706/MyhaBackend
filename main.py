@@ -2001,6 +2001,19 @@ from database import db, get_next_order_id  # ✅ make sure this import exists
 import httpx
 
 
+def create_razorpay_order(payload):
+    client = razorpay.Client(
+        auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET)
+    )
+
+    try:
+        return client.order.create(
+            payload,
+            timeout=(5, 20)
+        )
+    finally:
+        client.session.close()
+
 
 
 @app.post("/create-order")
@@ -2473,19 +2486,20 @@ async def create_order(request: Request):
         # 9. CREATE RAZORPAY ORDER
         # =====================================================
 
+        order_payload = {
+            "amount": amount_paise,
+            "currency": "INR",
+            "receipt": f"MYHA{order_id}",
+            "notes": {
+                "name": name,
+                "phone": phone,
+                "myha_order_id": str(order_id)
+            }
+        }
+
         razorpay_order = await asyncio.to_thread(
-            razorpay_client.order.create,
-            {
-                "amount": amount_paise,
-                "currency": "INR",
-                "receipt": f"MYHA{order_id}",
-                "notes": {
-                    "name": name,
-                    "phone": phone,
-                    "myha_order_id": str(order_id)
-                },
-            },
-            timeout=(5, 20)
+            create_razorpay_order,
+            order_payload
         )
 
         if not razorpay_order.get("id"):
